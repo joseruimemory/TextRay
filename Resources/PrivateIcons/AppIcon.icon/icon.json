@@ -1,0 +1,23 @@
+{
+  "fill-specializations" : [
+    { "value" : { "solid" : "srgb:0.92186,0.91026,0.88154,1.00000" } },
+    { "appearance" : "dark", "value" : { "solid" : "srgb:0.14337,0.14603,0.12986,1.00000" } }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "image-name-specializations" : [
+            { "value" : "RayGun_Light.png" },
+            { "appearance" : "dark", "value" : "RayGun_Dark.png" }
+          ],
+          "name" : "Text Ray · Mk.XII Vision",
+          "position" : { "scale" : 1.0, "translation-in-points" : [ 0, 0 ] }
+        }
+      ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.0 },
+      "translucency" : { "enabled" : false, "value" : 0.0 }
+    }
+  ],
+  "supported-platforms" : { "circles" : [ "watchOS" ], "squares" : "shared" }
+}
