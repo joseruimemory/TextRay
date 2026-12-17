@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 import TextRayCore
 import UniformTypeIdentifiers
@@ -33,6 +34,7 @@ enum TRTheme {
     static var keycapHover: Color { adaptive(light: (0.890, 0.890, 0.875, 1), dark: (0.235, 0.235, 0.224, 1)) }
 
     static var ink: Color { adaptive(light: (0.122, 0.125, 0.118, 1), dark: (0.925, 0.925, 0.910, 1)) }
+    static var nsInk: NSColor { adaptiveNS(light: (0.122, 0.125, 0.118, 1), dark: (0.925, 0.925, 0.910, 1)) }
     static var inkSoft: Color { adaptive(light: (0.282, 0.286, 0.271, 1), dark: (0.792, 0.792, 0.769, 1)) }
     static var inkMuted: Color { adaptive(light: (0.431, 0.435, 0.420, 1), dark: (0.588, 0.588, 0.565, 1)) }
     static var hairline: Color { adaptive(light: (0.122, 0.125, 0.118, 0.10), dark: (0.925, 0.925, 0.910, 0.09)) }
@@ -102,6 +104,62 @@ struct TRZapTriggerButtonStyle: ButtonStyle {
     }
 }
 
+// MARK: - Painel de Texto Seleccionável (não arrasta a janela com isMovableByWindowBackground)
+
+private final class NonDraggableTextView: NSTextView {
+    override var mouseDownCanMoveWindow: Bool { false }
+}
+
+private final class NonDraggableScrollView: NSScrollView {
+    override var mouseDownCanMoveWindow: Bool { false }
+}
+
+private struct SelectableMonoTextView: NSViewRepresentable {
+    let text: String
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NonDraggableScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
+
+        let textStorage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        textStorage.addLayoutManager(layoutManager)
+        let textContainer = NSTextContainer(containerSize: NSSize(width: 260, height: CGFloat.greatestFiniteMagnitude))
+        textContainer.widthTracksTextView = true
+        layoutManager.addTextContainer(textContainer)
+
+        let tv = NonDraggableTextView(frame: .zero, textContainer: textContainer)
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.drawsBackground = false
+        tv.isRichText = false
+        tv.allowsUndo = false
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainerInset = NSSize(width: 8, height: 10)
+        tv.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        tv.textColor = TRTheme.nsInk
+        tv.string = text
+
+        scrollView.documentView = tv
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let tv = scrollView.documentView as? NSTextView else { return }
+        if tv.string != text {
+            tv.string = text
+            tv.scrollToBeginningOfDocument(nil)
+        }
+        tv.textColor = TRTheme.nsInk
+    }
+}
+
 // MARK: - Motor Sonoro Unificado (05 Seco)
 
 @MainActor
@@ -113,6 +171,7 @@ final class TRSoundEngine {
     private let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
     private var isSetup = false
     private var cache: [String: AVAudioPCMBuffer] = [:]
+    private var idleStopTask: Task<Void, Never>?
     var isMuted = false
 
     private init() {}
@@ -128,15 +187,29 @@ final class TRSoundEngine {
             isSetup = true
         }
         if !engine.isRunning { try? engine.start() }
+        guard engine.isRunning else { return }
         for p in players where !p.isPlaying { p.play() }
+    }
+
+    private func scheduleIdleStop() {
+        idleStopTask?.cancel()
+        idleStopTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            for p in self.players { p.stop() }
+            if self.engine.isRunning { self.engine.stop() }
+        }
     }
 
     private func play(_ key: String, build: () -> AVAudioPCMBuffer) {
         guard !isMuted else { return }
+        idleStopTask?.cancel()
         ensureStarted()
+        guard engine.isRunning else { return }
         let buf = cache[key] ?? { let b = build(); cache[key] = b; return b }()
         let p = players[nextIdx]; nextIdx = (nextIdx + 1) % players.count
         p.scheduleBuffer(buf, at: nil, options: .interrupts, completionHandler: nil)
+        scheduleIdleStop()
     }
 
     func playClick(pitch: Double = 1.0) { play(String(format: "click-%.2f", pitch)) { Self.makeClick(pitch: pitch, format: self.format) } }
@@ -204,112 +277,261 @@ final class TRSoundEngine {
 @MainActor
 final class TextRayViewModel {
     var selectedMode: TextMode = .prose {
-        didSet { TRSoundEngine.shared.playClick(pitch: selectedMode == .prose ? 1.08 : 0.94) }
+        didSet {
+            guard oldValue != selectedMode else { return }
+            TRSoundEngine.shared.playClick(pitch: selectedMode == .prose ? 1.08 : 0.94)
+            if didAttemptOCR { needsZap = true }
+        }
     }
     var selectedFormat: TextExportFormat = .markdown {
-        didSet { TRSoundEngine.shared.playClick(pitch: selectedFormat.sonicPitchMultiplier) }
+        didSet {
+            guard oldValue != selectedFormat else { return }
+            TRSoundEngine.shared.playClick(pitch: selectedFormat.sonicPitchMultiplier)
+            if didAttemptOCR { needsZap = true }
+        }
     }
     var isMuted = false {
         didSet { TRSoundEngine.shared.isMuted = isMuted }
     }
 
     var sourceURL: URL?
+    var originalPreview: NSImage?
     var scanPreview: NSImage?
     var extractedText: String = ""
     var currentTextURL: URL?
+    var lastExportedFormat: TextExportFormat?
     var savedURL: URL?
     var showingScanOverlay = false
     var isZapping = false
+    var needsZap = false
+    var hasDetectedText = false
+    var didAttemptOCR = false
+    var lastError: String?
     var showChamberFlash = false
     var flashID = UUID()
     var statusBanner: String?
     var lifetimeScans: Int = UserDefaults.standard.integer(forKey: "textray.lifetime")
 
+    private var cachedSourceURL: URL?
+    private var cachedLines: [RecognizedLine]?
+    private var cachedScanPreviewURL: URL?
+    private var zapGeneration: UInt64 = 0
+    private var currentZapTask: Task<Void, Never>?
+    private var flashResetTask: Task<Void, Never>?
+
     private let sessionFolder: URL = {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("TextRay-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+            try? FileManager.default.removeItem(at: dir)
+        }
         return dir
     }()
 
-    var canZap: Bool { sourceURL != nil && !isZapping }
+    var canZap: Bool { sourceURL != nil }
+
+    /// Extensão real do ficheiro actualmente gerado (ou do formato seleccionado antes de gerar).
+    var exportedFileExtension: String {
+        if let url = currentTextURL, !url.pathExtension.isEmpty {
+            return url.pathExtension
+        }
+        return (lastExportedFormat ?? selectedFormat).fileExtension
+    }
 
     func selectMode(_ m: TextMode) {
         selectedMode = m
-        if sourceURL != nil { zapCurrent() }
     }
 
     func selectFormat(_ f: TextExportFormat) {
         selectedFormat = f
-        if sourceURL != nil { zapCurrent() }
+    }
+
+    func toggleScanOverlay() {
+        guard didAttemptOCR else { return }
+        showingScanOverlay.toggle()
     }
 
     func openFilePicker() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url { loadSourceURL(url, autoFire: true) }
+        if panel.runModal() == .OK, let url = panel.url { loadSourceURL(url, autoFire: false) }
     }
 
     func pasteFromClipboard() {
         let pb = NSPasteboard.general
-        if let urls = pb.readObjects(forClasses: [NSURL.self]) as? [URL], let first = urls.first {
-            loadSourceURL(first, autoFire: true)
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let first = urls.first {
+            loadSourceURL(first, autoFire: false)
             return
         }
-        if let img = NSImage(pasteboard: pb), let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) {
-            let tmp = sessionFolder.appendingPathComponent("clipboard-\(Int(Date().timeIntervalSince1970)).png")
-            if (try? png.write(to: tmp)) != nil { loadSourceURL(tmp, autoFire: true) }
+        if let img = NSImage(pasteboard: pb),
+           let tiff = img.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            try? FileManager.default.createDirectory(at: sessionFolder, withIntermediateDirectories: true)
+            let tmp = sessionFolder.appendingPathComponent("textray-clip-\(UUID().uuidString.prefix(8)).png")
+            if (try? png.write(to: tmp, options: .atomic)) != nil {
+                loadSourceURL(tmp, autoFire: false)
+            }
         }
     }
 
-    func loadSourceURL(_ url: URL, autoFire: Bool) {
+    func loadSourceURL(_ url: URL, autoFire: Bool = false) {
+        guard url.isFileURL,
+              let ut = UTType(filenameExtension: url.pathExtension),
+              ut.conforms(to: .image) else {
+            statusBanner = "Ficheiro não é imagem"
+            return
+        }
+        currentZapTask?.cancel()
+        currentZapTask = nil
+        flashResetTask?.cancel()
+        flashResetTask = nil
+        zapGeneration &+= 1
+        isZapping = false
+        needsZap = false
+        showingScanOverlay = false
+        showChamberFlash = false
+
         sourceURL = url
-        scanPreview = NSImage(contentsOf: url)
+        let orig = NSImage(contentsOf: url)
+        originalPreview = orig
+        scanPreview = orig
+        extractedText = ""
+        currentTextURL = nil
+        lastExportedFormat = nil
         savedURL = nil
+        hasDetectedText = false
+        didAttemptOCR = false
+        lastError = nil
         statusBanner = nil
+        cachedSourceURL = nil
+        cachedLines = nil
+        cachedScanPreviewURL = nil
+
+        TRSoundEngine.shared.playClick(pitch: 1.0)
         if autoFire { zapCurrent() }
     }
 
     func zapCurrent() {
-        guard let src = sourceURL, !isZapping else { return }
+        guard let src = sourceURL else { return }
+        currentZapTask?.cancel()
+        zapGeneration &+= 1
+        let myGen = zapGeneration
+
         let mode = selectedMode
         let format = selectedFormat
         let outDir = sessionFolder
-        isZapping = true
-        savedURL = nil
+        let previousTextURL = currentTextURL
+        let reuseLines: ([RecognizedLine], URL)? = {
+            guard cachedSourceURL?.standardizedFileURL == src.standardizedFileURL,
+                  let lines = cachedLines,
+                  let scanURL = cachedScanPreviewURL,
+                  FileManager.default.fileExists(atPath: scanURL.path) else {
+                return nil
+            }
+            return (lines, scanURL)
+        }()
 
-        Task.detached(priority: .userInitiated) {
+        isZapping = true
+        lastError = nil
+        savedURL = nil
+        showingScanOverlay = false
+
+        TRSoundEngine.shared.playZap(pitch: format.sonicPitchMultiplier)
+        triggerChamberFlash()
+
+        currentZapTask = Task.detached(priority: .userInitiated) {
             do {
-                let res = try TextRayEngine.zap(url: src, mode: mode, format: format, outputDirectory: outDir)
-                let preview = NSImage(contentsOf: res.scanPreviewURL)
+                let res: TextResult
+                let preview: NSImage?
+                if let (lines, scanURL) = reuseLines {
+                    res = try TextRayEngine.formatResult(
+                        sourceURL: src,
+                        lines: lines,
+                        scanPreviewURL: scanURL,
+                        mode: mode,
+                        format: format,
+                        outputDirectory: outDir
+                    )
+                    preview = NSImage(contentsOf: scanURL)
+                } else {
+                    res = try TextRayEngine.zap(url: src, mode: mode, format: format, outputDirectory: outDir)
+                    preview = NSImage(contentsOf: res.scanPreviewURL)
+                }
+
                 await MainActor.run {
-                    self.currentTextURL = res.textFileURL
-                    self.extractedText = res.extractedText
-                    self.scanPreview = preview
+                    guard myGen == self.zapGeneration && !Task.isCancelled else {
+                        if res.hasDetectedText {
+                            try? FileManager.default.removeItem(at: res.textFileURL)
+                        }
+                        if reuseLines == nil {
+                            try? FileManager.default.removeItem(at: res.scanPreviewURL)
+                        }
+                        return
+                    }
+
+                    if let prev = previousTextURL,
+                       prev != res.textFileURL,
+                       prev.standardizedFileURL.path.hasPrefix(outDir.standardizedFileURL.path) {
+                        try? FileManager.default.removeItem(at: prev)
+                    }
+
+                    self.cachedSourceURL = src
+                    self.cachedLines = res.recognizedLines
+                    self.cachedScanPreviewURL = res.scanPreviewURL
+                    self.scanPreview = preview ?? self.originalPreview
+                    self.didAttemptOCR = true
+                    self.needsZap = false
                     self.isZapping = false
-                    self.lifetimeScans += 1
-                    UserDefaults.standard.set(self.lifetimeScans, forKey: "textray.lifetime")
-                    self.flashID = UUID()
-                    self.showChamberFlash = true
-                    TRSoundEngine.shared.playZap(pitch: format.sonicPitchMultiplier)
-                    self.statusBanner = "\(res.lineCount) linhas · \(res.wordCount) palavras · .\(format.fileExtension)"
+                    self.lastError = nil
+
+                    if res.hasDetectedText {
+                        self.hasDetectedText = true
+                        self.currentTextURL = res.textFileURL
+                        self.lastExportedFormat = res.format
+                        self.extractedText = res.extractedText
+                        self.lifetimeScans += 1
+                        UserDefaults.standard.set(self.lifetimeScans, forKey: "textray.lifetime")
+                        self.statusBanner = "\(res.lineCount) linhas · \(res.wordCount) palavras · .\(res.format.fileExtension)"
+                    } else {
+                        self.hasDetectedText = false
+                        self.currentTextURL = nil
+                        self.lastExportedFormat = nil
+                        self.extractedText = ""
+                        self.statusBanner = "Nenhum texto detectado"
+                    }
                 }
             } catch {
                 await MainActor.run {
+                    guard myGen == self.zapGeneration && !Task.isCancelled else { return }
                     self.isZapping = false
+                    self.lastError = error.localizedDescription
                     self.statusBanner = error.localizedDescription
                 }
             }
         }
     }
 
+    private func triggerChamberFlash() {
+        flashResetTask?.cancel()
+        flashID = UUID()
+        showChamberFlash = true
+        flashResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            self?.showChamberFlash = false
+        }
+    }
+
     func copyTextToClipboard() {
-        guard !extractedText.isEmpty else { return }
+        guard hasDetectedText, !extractedText.isEmpty else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(extractedText, forType: .string)
         TRSoundEngine.shared.playClick(pitch: 1.16)
-        statusBanner = "Texto copiado (.\(selectedFormat.fileExtension))"
+        statusBanner = "Copiado para a área de transferência"
     }
 
     func saveCurrent() {
@@ -317,44 +539,79 @@ final class TextRayViewModel {
             NSWorkspace.shared.activateFileViewerSelecting([saved])
             return
         }
-        guard let url = currentTextURL, let src = sourceURL else { return }
-        if NSEvent.modifierFlags.contains(.option) || src.path.hasPrefix(FileManager.default.temporaryDirectory.path) {
+        guard hasDetectedText, let url = currentTextURL, let src = sourceURL else { return }
+        let tmpPath = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        if NSEvent.modifierFlags.contains(.option) || src.standardizedFileURL.path.hasPrefix(tmpPath) {
             saveCurrentAs()
             return
         }
-        let folder = src.deletingLastPathComponent()
-        let ext = selectedFormat.fileExtension
-        let base = url.deletingPathExtension().lastPathComponent
-        var dest = folder.appendingPathComponent("\(base).\(ext)")
-        var n = 2
-        while FileManager.default.fileExists(atPath: dest.path) {
-            dest = folder.appendingPathComponent("\(base)-\(n).\(ext)")
-            n += 1
-        }
-        if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+        let format = lastExportedFormat ?? (url.pathExtension == "txt" ? .plainText : .markdown)
+        let dest = TextRayEngine.uniqueOutputURL(for: src, format: format, in: src.deletingLastPathComponent())
+        do {
+            let data = try Data(contentsOf: url)
+            try data.write(to: dest, options: .atomic)
             savedURL = dest
             TRSoundEngine.shared.playClick(pitch: 1.12)
             statusBanner = "Guardado: \(dest.lastPathComponent)"
+        } catch {
+            statusBanner = "Erro ao guardar: \(error.localizedDescription)"
         }
     }
 
     func saveCurrentAs() {
-        guard let url = currentTextURL else { return }
+        guard hasDetectedText, let url = currentTextURL else { return }
+        let ext = url.pathExtension.isEmpty ? "txt" : url.pathExtension
+        let format = lastExportedFormat ?? (ext == "txt" ? .plainText : .markdown)
+        let base = sourceURL?.deletingPathExtension().lastPathComponent
+            ?? url.deletingPathExtension().lastPathComponent
         let panel = NSSavePanel()
-        panel.allowedContentTypes = selectedFormat == .plainText ? [.plainText] : [UTType(filenameExtension: "md") ?? .plainText]
-        panel.nameFieldStringValue = url.lastPathComponent
+        panel.allowedContentTypes = [UTType(filenameExtension: ext) ?? .plainText]
+        panel.nameFieldStringValue = "\(base)-\(format.fileTag).\(ext)"
         if panel.runModal() == .OK, let dst = panel.url {
-            try? FileManager.default.removeItem(at: dst)
-            if (try? FileManager.default.copyItem(at: url, to: dst)) != nil {
+            do {
+                let data = try Data(contentsOf: url)
+                try data.write(to: dst, options: .atomic)
                 savedURL = dst
                 TRSoundEngine.shared.playClick(pitch: 1.12)
                 statusBanner = "Guardado: \(dst.lastPathComponent)"
+            } catch {
+                statusBanner = "Erro ao guardar: \(error.localizedDescription)"
             }
         }
     }
 
     func clearChamber() {
-        sourceURL = nil; scanPreview = nil; extractedText = ""; currentTextURL = nil; savedURL = nil; statusBanner = nil
+        currentZapTask?.cancel()
+        currentZapTask = nil
+        flashResetTask?.cancel()
+        flashResetTask = nil
+        zapGeneration &+= 1
+        isZapping = false
+        needsZap = false
+        showingScanOverlay = false
+        showChamberFlash = false
+        hasDetectedText = false
+        didAttemptOCR = false
+        lastError = nil
+        sourceURL = nil
+        originalPreview = nil
+        scanPreview = nil
+        extractedText = ""
+        currentTextURL = nil
+        lastExportedFormat = nil
+        savedURL = nil
+        statusBanner = nil
+        cachedSourceURL = nil
+        cachedLines = nil
+        cachedScanPreviewURL = nil
+        cleanupSessionFolder()
+    }
+
+    func cleanupSessionFolder() {
+        let fm = FileManager.default
+        if let items = try? fm.contentsOfDirectory(at: sessionFolder, includingPropertiesForKeys: nil) {
+            for item in items { try? fm.removeItem(at: item) }
+        }
     }
 }
 
@@ -386,7 +643,11 @@ struct TextRayView: View {
                 Circle().fill(TRTheme.recess).frame(width: 10, height: 10)
                     .overlay(Circle().strokeBorder(TRTheme.hairlineStrong, lineWidth: 0.75))
                 Circle()
-                    .fill(vm.isZapping ? TRTheme.rayVermilion : (!vm.extractedText.isEmpty ? TRTheme.plasmaMint : (vm.sourceURL != nil ? TRTheme.rayCyan : TRTheme.inkMuted.opacity(0.45))))
+                    .fill(
+                        vm.isZapping ? TRTheme.rayVermilion :
+                        ((vm.hasDetectedText && !vm.needsZap) ? TRTheme.plasmaMint :
+                         (vm.sourceURL != nil ? TRTheme.rayAmber : TRTheme.inkMuted.opacity(0.45)))
+                    )
                     .frame(width: 5.5, height: 5.5)
             }
             Text("TEXT RAY · MK.XII")
@@ -406,6 +667,7 @@ struct TextRayView: View {
                 Image(systemName: vm.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill").font(.system(size: 10)).frame(width: 14)
             }
             .buttonStyle(TRKeycapButtonStyle(isCompact: true))
+            .help(vm.isMuted ? "Ligar som do raio" : "Silenciar som do raio")
         }
         .padding(.horizontal, TRTheme.margin)
         .frame(height: 40)
@@ -414,7 +676,7 @@ struct TextRayView: View {
     private var chamberView: some View {
         ZStack {
             TRTheme.chamberGradient
-            if vm.sourceURL == nil && vm.extractedText.isEmpty {
+            if vm.sourceURL == nil && !vm.hasDetectedText {
                 emptyChamber
             } else {
                 resultStage
@@ -464,25 +726,99 @@ struct TextRayView: View {
     private var resultStage: some View {
         VStack(spacing: 0) {
             ZStack {
-                if vm.showingScanOverlay, let img = vm.scanPreview {
+                if vm.showingScanOverlay, let img = vm.scanPreview ?? vm.originalPreview {
                     Image(nsImage: img)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(TRTheme.rayCyan.opacity(0.65), lineWidth: 1))
                         .padding(12)
-                } else {
-                    ScrollView {
-                        Text(vm.extractedText.isEmpty ? "A ler texto com Apple Vision…" : vm.extractedText)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(TRTheme.ink)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
+                } else if vm.isZapping {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("A ler texto com Apple Vision…")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(TRTheme.inkMuted)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TRTheme.card))
                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(TRTheme.hairlineStrong, lineWidth: 0.75))
                     .padding(12)
+                } else if let err = vm.lastError {
+                    VStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 18))
+                            .foregroundColor(TRTheme.rayVermilion)
+                        Text(err)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(TRTheme.inkSoft)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 12)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TRTheme.card))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(TRTheme.rayVermilion.opacity(0.45), lineWidth: 0.75))
+                    .padding(12)
+                } else if vm.didAttemptOCR && !vm.hasDetectedText {
+                    VStack(spacing: 8) {
+                        Image(systemName: "text.magnifyingglass")
+                            .font(.system(size: 18))
+                            .foregroundColor(TRTheme.rayAmber)
+                        Text("Nenhum texto detectado nesta imagem.")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(TRTheme.inkSoft)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 12)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TRTheme.card))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(TRTheme.rayAmber.opacity(0.55), lineWidth: 0.75))
+                    .padding(12)
+                } else if vm.hasDetectedText {
+                    VStack(spacing: 0) {
+                        if vm.needsZap {
+                            HStack(spacing: 5) {
+                                Circle().fill(TRTheme.rayAmber).frame(width: 5, height: 5)
+                                Text("Parâmetros alterados · carrega ZAP")
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .foregroundColor(TRTheme.rayAmber)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 22)
+                            .background(TRTheme.recess.opacity(0.65))
+                            .overlay(alignment: .bottom) { hairline }
+                        }
+                        SelectableMonoTextView(text: vm.extractedText)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(TRTheme.card))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(TRTheme.hairlineStrong, lineWidth: 0.75))
+                    .padding(12)
+                } else if let orig = vm.originalPreview {
+                    ZStack {
+                        Image(nsImage: orig)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(TRTheme.hairlineStrong, lineWidth: 0.75))
+                            .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                            .padding(12)
+                        VStack {
+                            HStack {
+                                Text("ORIGINAL")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(Capsule().fill(TRTheme.rayAmber.opacity(0.90)))
+                                Spacer()
+                            }
+                            Spacer()
+                        }
+                        .padding(18)
+                        .allowsHitTesting(false)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -493,22 +829,29 @@ struct TextRayView: View {
                     .foregroundColor(TRTheme.inkSoft)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
-                Button { vm.showingScanOverlay.toggle() } label: {
+                Button { vm.toggleScanOverlay() } label: {
                     Text(vm.showingScanOverlay ? "TEXTO" : "SCAN").font(.system(size: 9, weight: .semibold, design: .monospaced))
                 }
                 .buttonStyle(TRKeycapButtonStyle(isActive: vm.showingScanOverlay, isCompact: true))
+                .disabled(!vm.didAttemptOCR)
+                .help("Alternar texto / mira óptica (Espaço)")
+
                 Button { vm.copyTextToClipboard() } label: { Image(systemName: "doc.on.doc") }
                     .buttonStyle(TRKeycapButtonStyle(isCompact: true))
-                    .disabled(vm.extractedText.isEmpty).help("Copiar texto (⌘C)")
+                    .disabled(!vm.hasDetectedText)
+                    .help("Copiar texto (⌘C)")
+
                 Button { vm.saveCurrent() } label: {
                     Image(systemName: vm.savedURL != nil ? "checkmark.circle.fill" : "square.and.arrow.down")
                         .foregroundColor(vm.savedURL != nil ? TRTheme.plasmaMint : nil)
                 }
                 .buttonStyle(TRKeycapButtonStyle(isCompact: true))
-                .disabled(vm.currentTextURL == nil)
-                .help("Gravar .\(vm.selectedFormat.fileExtension) ao lado da imagem (⌘S)")
+                .disabled(!vm.hasDetectedText || vm.currentTextURL == nil)
+                .help(vm.savedURL != nil ? "Guardado · clica para mostrar no Finder" : "Guardar .\(vm.exportedFileExtension) ao lado da imagem (⌘S) · ⌥-clique Guardar como…")
+
                 Button { vm.clearChamber() } label: { Image(systemName: "xmark") }
                     .buttonStyle(TRKeycapButtonStyle(isCompact: true))
+                    .help("Limpar câmara (⌘⌫)")
             }
             .padding(.horizontal, TRTheme.margin)
             .frame(height: 40)
@@ -542,6 +885,7 @@ struct TextRayView: View {
                         .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(isSelected ? TRTheme.ink : TRTheme.hairlineStrong, lineWidth: isSelected ? 1.15 : 0.75))
                     }
                     .buttonStyle(.plain)
+                    .help(mode.shortSpec)
                 }
             }
             Spacer().frame(height: 16)
@@ -572,12 +916,14 @@ struct TextRayView: View {
     private var triggerDeck: some View {
         HStack(spacing: TRTheme.gutter) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(vm.statusBanner != nil ? "VISION OCR" : "LEITURA")
+                Text(vm.needsZap ? "ALTERADO" : (vm.statusBanner != nil ? "VISION OCR" : "LEITURA"))
                     .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                    .tracking(0.9).foregroundColor(TRTheme.inkMuted)
-                Text(vm.statusBanner ?? (vm.lifetimeScans == 0 ? "Pronto" : "\(vm.lifetimeScans) leituras"))
+                    .tracking(0.9)
+                    .foregroundColor(vm.needsZap ? TRTheme.rayAmber : TRTheme.inkMuted)
+                Text(vm.needsZap ? "Carrega ZAP" : (vm.statusBanner ?? (vm.lifetimeScans == 0 ? "Pronto" : "\(vm.lifetimeScans) leituras")))
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundColor(TRTheme.ink).lineLimit(1).truncationMode(.tail)
+                    .foregroundColor(vm.needsZap ? TRTheme.rayAmber : TRTheme.ink)
+                    .lineLimit(1).truncationMode(.tail)
             }
             .frame(width: TRTheme.twoColWidth, alignment: .leading)
 
@@ -594,6 +940,7 @@ struct TextRayView: View {
             .frame(width: TRTheme.twoColWidth)
             .disabled(!vm.canZap)
             .keyboardShortcut(.return, modifiers: .command)
+            .help("Extrair texto com Apple Vision (⌘↩)")
         }
         .padding(.horizontal, TRTheme.margin)
         .frame(height: 60)
@@ -605,7 +952,7 @@ struct TextRayView: View {
                 var url: URL?
                 if let data = item as? Data { url = URL(dataRepresentation: data, relativeTo: nil) }
                 else if let u = item as? URL { url = u }
-                if let url { Task { @MainActor in vm.loadSourceURL(url, autoFire: true) } }
+                if let url { Task { @MainActor in vm.loadSourceURL(url, autoFire: false) } }
             }
             return true
         }
@@ -630,13 +977,17 @@ struct TextRayApp: App {
         Window("Text Ray", id: "main") {
             TextRayView(vm: vm)
                 .onAppear {
+                    delegate.attach(vm)
                     if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
                         window.titlebarAppearsTransparent = true
                         window.titleVisibility = .hidden
-                        window.styleMask.insert(.fullSizeContentView)
+                        window.styleMask.remove(.fullSizeContentView)
                         window.backgroundColor = TRTheme.nsChassis
                         window.isMovableByWindowBackground = true
                     }
+                }
+                .onOpenURL { url in
+                    vm.loadSourceURL(url, autoFire: false)
                 }
         }
         .windowResizability(.contentSize)
@@ -645,20 +996,76 @@ struct TextRayApp: App {
             CommandGroup(after: .newItem) {
                 Button("Escolher Imagem…") { vm.openFilePicker() }.keyboardShortcut("o", modifiers: .command)
                 Divider()
-                Button(vm.savedURL != nil ? "Mostrar no Finder" : "Gravar .\(vm.selectedFormat.fileExtension) ao Lado") { vm.saveCurrent() }
-                    .keyboardShortcut("s", modifiers: .command).disabled(vm.currentTextURL == nil)
+                Button(vm.savedURL != nil ? "Mostrar no Finder" : "Guardar .\(vm.exportedFileExtension) ao Lado") { vm.saveCurrent() }
+                    .keyboardShortcut("s", modifiers: .command).disabled(!vm.hasDetectedText || vm.currentTextURL == nil)
                 Button("Guardar Como…") { vm.saveCurrentAs() }
-                    .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(vm.currentTextURL == nil)
+                    .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!vm.hasDetectedText || vm.currentTextURL == nil)
+                Divider()
+                Button("Limpar Câmara") { vm.clearChamber() }
+                    .keyboardShortcut(.delete, modifiers: .command)
+                    .disabled(vm.sourceURL == nil && !vm.hasDetectedText)
             }
             CommandGroup(replacing: .pasteboard) {
                 Button("Colar Imagem") { vm.pasteFromClipboard() }.keyboardShortcut("v", modifiers: .command)
-                Button("Copiar Texto Extraído") { vm.copyTextToClipboard() }.keyboardShortcut("c", modifiers: .command).disabled(vm.extractedText.isEmpty)
+                Button("Copiar Texto") {
+                    if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.selectedRange().length > 0 {
+                        NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
+                        TRSoundEngine.shared.playClick(pitch: 1.16)
+                    } else {
+                        vm.copyTextToClipboard()
+                    }
+                }
+                .keyboardShortcut("c", modifiers: .command)
+                .disabled(!vm.hasDetectedText)
+                Button("Seleccionar Tudo") {
+                    NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("a", modifiers: .command)
+                .disabled(!vm.hasDetectedText)
             }
         }
     }
 }
 
+@MainActor
 final class TextRayDelegate: NSObject, NSApplicationDelegate {
+    weak var vm: TextRayViewModel?
+    private var pendingURL: URL?
+    private var spaceMonitor: Any?
+
+    func attach(_ vm: TextRayViewModel) {
+        self.vm = vm
+        if let url = pendingURL {
+            pendingURL = nil
+            vm.loadSourceURL(url, autoFire: false)
+        }
+        if spaceMonitor == nil {
+            spaceMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard Int(event.keyCode) == kVK_Space,
+                      event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+                      NSApp.keyWindow?.canBecomeMain == true,
+                      let vm = self?.vm,
+                      vm.didAttemptOCR else {
+                    return event
+                }
+                if !vm.showingScanOverlay, NSApp.keyWindow?.firstResponder is NSTextView {
+                    return event
+                }
+                vm.toggleScanOverlay()
+                return nil
+            }
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(.regular) }
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let first = urls.first else { return }
+        if let vm {
+            vm.loadSourceURL(first, autoFire: false)
+        } else {
+            pendingURL = first
+        }
+        application.activate(ignoringOtherApps: true)
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }

@@ -45,6 +45,10 @@ public enum TextExportFormat: String, CaseIterable, Identifiable, Sendable {
         self == .plainText ? "txt" : "md"
     }
 
+    public var fileTag: String {
+        self == .markdownQuote ? "textray-citacao" : "textray"
+    }
+
     public var sonicPitchMultiplier: Double {
         switch self {
         case .plainText: return 1.12
@@ -54,15 +58,28 @@ public enum TextExportFormat: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public struct RecognizedLine: Sendable {
+    public let text: String
+    public let box: CGRect // Vision normalized bottom-left coordinates (0...1)
+
+    public init(text: String, box: CGRect) {
+        self.text = text
+        self.box = box
+    }
+}
+
 public struct TextResult: Sendable {
     public let sourceURL: URL
     public let textFileURL: URL
     public let scanPreviewURL: URL
     public let extractedText: String
+    public let recognizedLines: [RecognizedLine]
     public let lineCount: Int
     public let wordCount: Int
     public let mode: TextMode
     public let format: TextExportFormat
+
+    public var hasDetectedText: Bool { !recognizedLines.isEmpty }
 }
 
 public enum TextRayError: LocalizedError {
@@ -73,20 +90,15 @@ public enum TextRayError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .unreadableImage(let u): return "Não consegui ler \(u.lastPathComponent)."
+        case .unreadableImage(let u): return "Não foi possível ler \(u.lastPathComponent)."
         case .visionFailed(let msg): return "Falha OCR Vision: \(msg)"
         case .renderFailed: return "Falha ao renderizar mira óptica."
-        case .writeFailed(let u): return "Não consegui gravar \(u.lastPathComponent)."
+        case .writeFailed(let u): return "Não foi possível guardar \(u.lastPathComponent)."
         }
     }
 }
 
 public enum TextRayEngine {
-    private struct RecognizedLine {
-        let text: String
-        let box: CGRect // Vision normalized bottom-left coordinates (0...1)
-    }
-
     public static func loadOrientedImage(from url: URL) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
@@ -114,7 +126,7 @@ public enum TextRayEngine {
     ) -> URL {
         let dir = directory ?? sourceURL.deletingLastPathComponent()
         let base = sourceURL.deletingPathExtension().lastPathComponent
-        let tag = format == .markdownQuote ? "textray-citacao" : "textray"
+        let tag = format.fileTag
         let ext = format.fileExtension
         let first = dir.appendingPathComponent("\(base)-\(tag).\(ext)")
         if !FileManager.default.fileExists(atPath: first.path) { return first }
@@ -135,15 +147,7 @@ public enum TextRayEngine {
             throw TextRayError.unreadableImage(url)
         }
         let lines = try recognizeLines(in: cgImage)
-        let formattedText = formatRecognizedText(lines: lines, literal: mode == .literal, format: format)
-
         let outDir = outputDirectory ?? url.deletingLastPathComponent()
-        let textURL = uniqueOutputURL(for: url, format: format, in: outDir)
-        do {
-            try formattedText.write(to: textURL, atomically: true, encoding: .utf8)
-        } catch {
-            throw TextRayError.writeFailed(textURL)
-        }
 
         let scanCG = try renderOpticalScanOverlay(cgImage: cgImage, boxes: lines.map(\.box))
         let scanURL = outDir.appendingPathComponent("textray-scan-\(UUID().uuidString.prefix(8)).jpg")
@@ -155,16 +159,48 @@ public enum TextRayEngine {
             throw TextRayError.writeFailed(scanURL)
         }
 
+        return try formatResult(
+            sourceURL: url,
+            lines: lines,
+            scanPreviewURL: scanURL,
+            mode: mode,
+            format: format,
+            outputDirectory: outDir
+        )
+    }
+
+    /// Reformata instantaneamente linhas já reconhecidas (cache OCR) para outro modo/formato sem correr Vision de novo.
+    public static func formatResult(
+        sourceURL: URL,
+        lines: [RecognizedLine],
+        scanPreviewURL: URL,
+        mode: TextMode,
+        format: TextExportFormat,
+        outputDirectory: URL? = nil
+    ) throws -> TextResult {
+        let outDir = outputDirectory ?? sourceURL.deletingLastPathComponent()
+        let textURL = uniqueOutputURL(for: sourceURL, format: format, in: outDir)
+        let formattedText = formatRecognizedText(lines: lines, literal: mode == .literal, format: format)
+
+        if !lines.isEmpty {
+            do {
+                try formattedText.write(to: textURL, atomically: true, encoding: .utf8)
+            } catch {
+                throw TextRayError.writeFailed(textURL)
+            }
+        }
+
         let wordCount = formattedText
             .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
             .filter { $0 != ">" }
             .count
 
         return TextResult(
-            sourceURL: url,
+            sourceURL: sourceURL,
             textFileURL: textURL,
-            scanPreviewURL: scanURL,
+            scanPreviewURL: scanPreviewURL,
             extractedText: formattedText,
+            recognizedLines: lines,
             lineCount: lines.count,
             wordCount: wordCount,
             mode: mode,
@@ -206,9 +242,9 @@ public enum TextRayEngine {
         return rawLines
     }
 
-    private static func formatRecognizedText(lines: [RecognizedLine], literal: Bool, format: TextExportFormat) -> String {
+    public static func formatRecognizedText(lines: [RecognizedLine], literal: Bool, format: TextExportFormat) -> String {
         guard !lines.isEmpty else {
-            return "Nenhum texto detectado nesta imagem."
+            return ""
         }
 
         let heights = lines.map { Double($0.box.height) }.sorted()
