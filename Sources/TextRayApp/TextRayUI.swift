@@ -276,16 +276,38 @@ final class TRSoundEngine {
 @Observable
 @MainActor
 final class TextRayViewModel {
+    struct Snapshot {
+        var selectedMode: TextMode
+        var selectedFormat: TextExportFormat
+        var extractedText: String
+        var currentTextURL: URL?
+        var lastExportedFormat: TextExportFormat?
+        var savedURL: URL?
+        var scanPreview: NSImage?
+        var showingScanOverlay: Bool
+        var needsZap: Bool
+        var hasDetectedText: Bool
+        var didAttemptOCR: Bool
+        var lastError: String?
+        var statusBanner: String?
+    }
+
     var selectedMode: TextMode = .prose {
         didSet {
-            guard oldValue != selectedMode else { return }
+            guard !isRestoringSnapshot, oldValue != selectedMode else { return }
+            var snap = makeSnapshot()
+            snap.selectedMode = oldValue
+            recordSnapshot(snap)
             TRSoundEngine.shared.playClick(pitch: selectedMode == .prose ? 1.08 : 0.94)
             if didAttemptOCR { needsZap = true }
         }
     }
     var selectedFormat: TextExportFormat = .markdown {
         didSet {
-            guard oldValue != selectedFormat else { return }
+            guard !isRestoringSnapshot, oldValue != selectedFormat else { return }
+            var snap = makeSnapshot()
+            snap.selectedFormat = oldValue
+            recordSnapshot(snap)
             TRSoundEngine.shared.playClick(pitch: selectedFormat.sonicPitchMultiplier)
             if didAttemptOCR { needsZap = true }
         }
@@ -312,12 +334,20 @@ final class TextRayViewModel {
     var statusBanner: String?
     var lifetimeScans: Int = UserDefaults.standard.integer(forKey: "textray.lifetime")
 
+    private let maxHistory = 15
+    private(set) var undoStack: [Snapshot] = []
+    private(set) var redoStack: [Snapshot] = []
+    private var isRestoringSnapshot = false
+
     private var cachedSourceURL: URL?
     private var cachedLines: [RecognizedLine]?
     private var cachedScanPreviewURL: URL?
     private var zapGeneration: UInt64 = 0
     private var currentZapTask: Task<Void, Never>?
     private var flashResetTask: Task<Void, Never>?
+
+    var canUndo: Bool { !undoStack.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
 
     private let sessionFolder: URL = {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("TextRay-\(UUID().uuidString.prefix(8))", isDirectory: true)
@@ -349,6 +379,118 @@ final class TextRayViewModel {
     func toggleScanOverlay() {
         guard didAttemptOCR else { return }
         showingScanOverlay.toggle()
+    }
+
+    // MARK: - Undo / Redo
+
+    private func makeSnapshot() -> Snapshot {
+        Snapshot(
+            selectedMode: selectedMode,
+            selectedFormat: selectedFormat,
+            extractedText: extractedText,
+            currentTextURL: currentTextURL,
+            lastExportedFormat: lastExportedFormat,
+            savedURL: savedURL,
+            scanPreview: scanPreview,
+            showingScanOverlay: showingScanOverlay,
+            needsZap: needsZap,
+            hasDetectedText: hasDetectedText,
+            didAttemptOCR: didAttemptOCR,
+            lastError: lastError,
+            statusBanner: statusBanner
+        )
+    }
+
+    private func recordSnapshot(_ snapshot: Snapshot? = nil) {
+        guard !isRestoringSnapshot else { return }
+        undoStack.append(snapshot ?? makeSnapshot())
+        if undoStack.count > maxHistory {
+            undoStack.removeFirst(undoStack.count - maxHistory)
+        }
+        redoStack.removeAll()
+        if !isZapping {
+            pruneUnreferencedSessionFiles()
+        }
+    }
+
+    private func restore(_ snapshot: Snapshot) {
+        currentZapTask?.cancel()
+        currentZapTask = nil
+        flashResetTask?.cancel()
+        flashResetTask = nil
+        zapGeneration &+= 1
+        isZapping = false
+        showChamberFlash = false
+
+        isRestoringSnapshot = true
+        defer { isRestoringSnapshot = false }
+
+        selectedMode = snapshot.selectedMode
+        selectedFormat = snapshot.selectedFormat
+        extractedText = snapshot.extractedText
+        currentTextURL = snapshot.currentTextURL
+        lastExportedFormat = snapshot.lastExportedFormat
+        savedURL = snapshot.savedURL
+        scanPreview = snapshot.scanPreview
+        showingScanOverlay = snapshot.showingScanOverlay
+        needsZap = snapshot.needsZap
+        hasDetectedText = snapshot.hasDetectedText
+        didAttemptOCR = snapshot.didAttemptOCR
+        lastError = snapshot.lastError
+        statusBanner = snapshot.statusBanner
+        pruneUnreferencedSessionFiles()
+    }
+
+    func undo() {
+        guard let previous = undoStack.popLast() else { return }
+        redoStack.append(makeSnapshot())
+        if redoStack.count > maxHistory {
+            redoStack.removeFirst(redoStack.count - maxHistory)
+        }
+        restore(previous)
+        TRSoundEngine.shared.playClick(pitch: 0.92)
+    }
+
+    func redo() {
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append(makeSnapshot())
+        if undoStack.count > maxHistory {
+            undoStack.removeFirst(undoStack.count - maxHistory)
+        }
+        restore(next)
+        TRSoundEngine.shared.playClick(pitch: 1.08)
+    }
+
+    private func clearHistory() {
+        undoStack.removeAll()
+        redoStack.removeAll()
+    }
+
+    private func referencedSessionPaths() -> Set<String> {
+        var paths = Set<String>()
+        if let src = sourceURL { paths.insert(src.standardizedFileURL.path) }
+        if let scan = cachedScanPreviewURL { paths.insert(scan.standardizedFileURL.path) }
+        if let cur = currentTextURL { paths.insert(cur.standardizedFileURL.path) }
+        for snap in undoStack {
+            if let out = snap.currentTextURL { paths.insert(out.standardizedFileURL.path) }
+        }
+        for snap in redoStack {
+            if let out = snap.currentTextURL { paths.insert(out.standardizedFileURL.path) }
+        }
+        return paths
+    }
+
+    private func pruneUnreferencedSessionFiles() {
+        guard !isZapping else { return }
+        let fm = FileManager.default
+        let kept = referencedSessionPaths()
+        if let items = try? fm.contentsOfDirectory(at: sessionFolder, includingPropertiesForKeys: nil) {
+            for item in items {
+                if !kept.contains(item.standardizedFileURL.path) {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
     }
 
     func openFilePicker() {
@@ -393,6 +535,7 @@ final class TextRayViewModel {
         needsZap = false
         showingScanOverlay = false
         showChamberFlash = false
+        clearHistory()
 
         sourceURL = url
         let orig = NSImage(contentsOf: url)
@@ -409,6 +552,7 @@ final class TextRayViewModel {
         cachedSourceURL = nil
         cachedLines = nil
         cachedScanPreviewURL = nil
+        pruneUnreferencedSessionFiles()
 
         TRSoundEngine.shared.playClick(pitch: 1.0)
         if autoFire { zapCurrent() }
@@ -416,6 +560,7 @@ final class TextRayViewModel {
 
     func zapCurrent() {
         guard let src = sourceURL else { return }
+        let preZapSnapshot = makeSnapshot()
         currentZapTask?.cancel()
         zapGeneration &+= 1
         let myGen = zapGeneration
@@ -423,7 +568,6 @@ final class TextRayViewModel {
         let mode = selectedMode
         let format = selectedFormat
         let outDir = sessionFolder
-        let previousTextURL = currentTextURL
         let reuseLines: ([RecognizedLine], URL)? = {
             guard cachedSourceURL?.standardizedFileURL == src.standardizedFileURL,
                   let lines = cachedLines,
@@ -463,19 +607,14 @@ final class TextRayViewModel {
 
                 await MainActor.run {
                     guard myGen == self.zapGeneration && !Task.isCancelled else {
-                        if res.hasDetectedText {
+                        let kept = self.referencedSessionPaths()
+                        if res.hasDetectedText && !kept.contains(res.textFileURL.standardizedFileURL.path) {
                             try? FileManager.default.removeItem(at: res.textFileURL)
                         }
-                        if reuseLines == nil {
+                        if reuseLines == nil && !kept.contains(res.scanPreviewURL.standardizedFileURL.path) {
                             try? FileManager.default.removeItem(at: res.scanPreviewURL)
                         }
                         return
-                    }
-
-                    if let prev = previousTextURL,
-                       prev != res.textFileURL,
-                       prev.standardizedFileURL.path.hasPrefix(outDir.standardizedFileURL.path) {
-                        try? FileManager.default.removeItem(at: prev)
                     }
 
                     self.cachedSourceURL = src
@@ -502,6 +641,7 @@ final class TextRayViewModel {
                         self.extractedText = ""
                         self.statusBanner = "Nenhum texto detectado"
                     }
+                    self.recordSnapshot(preZapSnapshot)
                 }
             } catch {
                 await MainActor.run {
@@ -509,6 +649,7 @@ final class TextRayViewModel {
                     self.isZapping = false
                     self.lastError = error.localizedDescription
                     self.statusBanner = error.localizedDescription
+                    self.pruneUnreferencedSessionFiles()
                 }
             }
         }
@@ -593,6 +734,7 @@ final class TextRayViewModel {
         hasDetectedText = false
         didAttemptOCR = false
         lastError = nil
+        clearHistory()
         sourceURL = nil
         originalPreview = nil
         scanPreview = nil
@@ -1004,6 +1146,25 @@ struct TextRayApp: App {
                 Button("Limpar Câmara") { vm.clearChamber() }
                     .keyboardShortcut(.delete, modifiers: .command)
                     .disabled(vm.sourceURL == nil && !vm.hasDetectedText)
+            }
+            CommandGroup(replacing: .undoRedo) {
+                Button("Desfazer") {
+                    if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.isEditable {
+                        NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+                    } else if NSApp.keyWindow?.attachedSheet == nil && !(NSApp.keyWindow is NSPanel) {
+                        if vm.canUndo { vm.undo() }
+                    }
+                }
+                .keyboardShortcut("z", modifiers: .command)
+
+                Button("Refazer") {
+                    if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.isEditable {
+                        NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
+                    } else if NSApp.keyWindow?.attachedSheet == nil && !(NSApp.keyWindow is NSPanel) {
+                        if vm.canRedo { vm.redo() }
+                    }
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
             }
             CommandGroup(replacing: .pasteboard) {
                 Button("Colar Imagem") { vm.pasteFromClipboard() }.keyboardShortcut("v", modifiers: .command)
