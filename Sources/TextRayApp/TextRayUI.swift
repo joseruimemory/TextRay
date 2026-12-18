@@ -706,6 +706,10 @@ final class TextRayViewModel {
         let base = sourceURL?.deletingPathExtension().lastPathComponent
             ?? url.deletingPathExtension().lastPathComponent
         let panel = NSSavePanel()
+        let tmpPath = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        if let src = sourceURL, !src.standardizedFileURL.path.hasPrefix(tmpPath) {
+            panel.directoryURL = src.deletingLastPathComponent()
+        }
         panel.allowedContentTypes = [UTType(filenameExtension: ext) ?? .plainText]
         panel.nameFieldStringValue = "\(base)-\(format.fileTag).\(ext)"
         if panel.runModal() == .OK, let dst = panel.url {
