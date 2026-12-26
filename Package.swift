@@ -12,5 +12,7 @@ let package = Package(
         .target(name: "TextRayCore"),
         .executableTarget(name: "TextRayApp", dependencies: ["TextRayCore"]),
         .testTarget(name: "TextRayCoreTests", dependencies: ["TextRayCore"]),
+        // The window app's own behaviour (chamber, sound, rendering), tested through the executable target.
+        .testTarget(name: "TextRayAppTests", dependencies: ["TextRayApp"]),
     ]
 )

@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import NaturalLanguage
 import UniformTypeIdentifiers
 import Vision
 
@@ -10,11 +11,11 @@ public enum TextMode: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
     public var code: String { self == .prose ? "01" : "02" }
-    public var title: String { self == .prose ? "Prosa" : "Literal" }
+    public var title: String { self == .prose ? String(localized: "Prosa") : String(localized: "Literal") }
     public var shortSpec: String {
         self == .prose
-            ? "01 · Prosa — junta parágrafos e desfaz hifens"
-            : "02 · Literal — preserva quebras de linha exactas"
+            ? String(localized: "01 · Prosa — junta parágrafos e desfaz hifens")
+            : String(localized: "02 · Literal — preserva quebras de linha exactas")
     }
 }
 
@@ -27,9 +28,9 @@ public enum TextExportFormat: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .plainText: return "TXT"
-        case .markdown: return "MARKDOWN"
-        case .markdownQuote: return "CITAÇÃO >"
+        case .plainText: return String(localized: "TXT")
+        case .markdown: return String(localized: "MARKDOWN")
+        case .markdownQuote: return String(localized: "CITAÇÃO >")
         }
     }
 
@@ -90,10 +91,10 @@ public enum TextRayError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .unreadableImage(let u): return "Não foi possível ler \(u.lastPathComponent)."
-        case .visionFailed(let msg): return "Falha OCR Vision: \(msg)"
-        case .renderFailed: return "Falha ao renderizar mira óptica."
-        case .writeFailed(let u): return "Não foi possível guardar \(u.lastPathComponent)."
+        case .unreadableImage(let u): return String(localized: "Não foi possível ler \(u.lastPathComponent).")
+        case .visionFailed(let msg): return String(localized: "Falha OCR Vision: \(msg)")
+        case .renderFailed: return String(localized: "Falha ao renderizar mira óptica.")
+        case .writeFailed(let u): return String(localized: "Não foi possível guardar \(u.lastPathComponent).")
         }
     }
 }
@@ -180,7 +181,8 @@ public enum TextRayEngine {
     ) throws -> TextResult {
         let outDir = outputDirectory ?? sourceURL.deletingLastPathComponent()
         let textURL = uniqueOutputURL(for: sourceURL, format: format, in: outDir)
-        let formattedText = formatRecognizedText(lines: lines, literal: mode == .literal, format: format)
+        let formatted = layOut(lines: lines, literal: mode == .literal, format: format)
+        let formattedText = formatted.body
 
         if !lines.isEmpty {
             do {
@@ -190,10 +192,7 @@ public enum TextRayEngine {
             }
         }
 
-        let wordCount = formattedText
-            .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
-            .filter { $0 != ">" }
-            .count
+        let wordCount = formatted.wordCount
 
         return TextResult(
             sourceURL: sourceURL,
@@ -208,12 +207,48 @@ public enum TextRayEngine {
         )
     }
 
+    /// The languages handed to Vision, as Raybox does (audit item 16): the preferred list, kept to what this Vision
+    /// supports. Vision has "pt-BR" for Portuguese and silently ignores "pt-PT"; if Apple adds "pt-PT" it comes first.
+    public static func recognitionLanguages(supported: [String]) -> [String] {
+        let preferred = ["pt-PT", "pt-BR", "en-US", "es-ES", "fr-FR", "de-DE", "it-IT"]
+        let available = Set(supported)
+        let valid = preferred.filter { available.contains($0) }
+        return valid.isEmpty ? ["pt-BR", "en-US", "es-ES", "fr-FR", "de-DE", "it-IT"] : valid
+    }
+
+    public static func recognitionLanguages() -> [String] {
+        recognitionLanguages(supported: (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? [])
+    }
+
+    /// Reading order, as Raybox does: sort strictly top to bottom (Vision's y = 1 is the top), which is a strict weak
+    /// ordering, then gather lines on the same visual row (within 55% of the shorter height of the row's first line)
+    /// and read each row left to right. The old single comparator with a tolerance was not transitive, so the order
+    /// depended on the order Vision returned the lines.
+    public static func orderLines(_ lines: [RecognizedLine]) -> [RecognizedLine] {
+        let byHeight = lines.sorted { a, b in
+            if a.box.midY != b.box.midY { return a.box.midY > b.box.midY }
+            return a.box.minX < b.box.minX
+        }
+        var visualRows: [[RecognizedLine]] = []
+        for line in byHeight {
+            if let anchor = visualRows.last?.first {
+                let rowTol = min(anchor.box.height, line.box.height) * 0.55
+                if abs(anchor.box.midY - line.box.midY) <= rowTol {
+                    visualRows[visualRows.count - 1].append(line)
+                    continue
+                }
+            }
+            visualRows.append([line])
+        }
+        return visualRows.flatMap { row in row.sorted { $0.box.minX < $1.box.minX } }
+    }
+
     private static func recognizeLines(in cgImage: CGImage) throws -> [RecognizedLine] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
         request.automaticallyDetectsLanguage = true
-        request.recognitionLanguages = ["pt-PT", "en-US", "es-ES", "fr-FR", "de-DE", "it-IT"]
+        request.recognitionLanguages = recognitionLanguages()
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
         do {
@@ -232,19 +267,18 @@ public enum TextRayEngine {
             rawLines.append(RecognizedLine(text: trimmed, box: obs.boundingBox))
         }
 
-        rawLines.sort { a, b in
-            let rowTol = min(a.box.height, b.box.height) * 0.55
-            if abs(a.box.midY - b.box.midY) > rowTol {
-                return a.box.midY > b.box.midY
-            }
-            return a.box.minX < b.box.minX
-        }
-        return rawLines
+        return orderLines(rawLines)
     }
 
     public static func formatRecognizedText(lines: [RecognizedLine], literal: Bool, format: TextExportFormat) -> String {
+        layOut(lines: lines, literal: literal, format: format).body
+    }
+
+    /// The text in its format, plus its word count. As in Raybox, the words are counted in the paragraphs, so the
+    /// Markdown title and the quote marks are not words.
+    private static func layOut(lines: [RecognizedLine], literal: Bool, format: TextExportFormat) -> (body: String, wordCount: Int) {
         guard !lines.isEmpty else {
-            return ""
+            return ("", 0)
         }
 
         let heights = lines.map { Double($0.box.height) }.sorted()
@@ -274,36 +308,84 @@ public enum TextRayEngine {
         }
         if !currentPara.isEmpty { paragraphs.append(currentPara) }
 
+        // Markdown joins a literal line to the next only with two trailing spaces (a forced break), as in Raybox.
+        let literalLineBreak = (format == .markdown) ? "  \n" : "\n"
         let joinedParagraphs: [String] = paragraphs.map { paraLines in
-            if literal {
-                return paraLines.joined(separator: "\n")
-            } else {
-                var result = ""
-                for (i, raw) in paraLines.enumerated() {
-                    if i == 0 {
-                        result = raw
-                    } else if result.hasSuffix("-") && !result.hasSuffix(" -") {
-                        result.removeLast()
-                        result += raw
-                    } else {
-                        result += " " + raw
-                    }
-                }
-                return result
-            }
+            literal ? paraLines.joined(separator: literalLineBreak) : unwrapProse(paraLines)
+        }
+
+        let wordCount = joinedParagraphs.reduce(0) { acc, para in
+            acc + para.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
         }
 
         switch format {
-        case .plainText, .markdown:
-            return joinedParagraphs.joined(separator: "\n\n") + "\n"
+        case .plainText:
+            return (joinedParagraphs.joined(separator: "\n\n") + "\n", wordCount)
+        case .markdown:
+            // The document gets a title, as in Raybox: «# Texto», «# Text» in English (audit RGB-10: in the language
+            // of the text when it is known, else in the interface language).
+            let heading = markdownHeading(for: joinedParagraphs.joined(separator: " "))
+            return ("# \(heading)\n\n" + joinedParagraphs.joined(separator: "\n\n") + "\n", wordCount)
         case .markdownQuote:
             let quoted = joinedParagraphs.map { para in
                 para.split(separator: "\n", omittingEmptySubsequences: false)
                     .map { "> \($0)" }
                     .joined(separator: "\n")
             }
-            return quoted.joined(separator: "\n>\n") + "\n"
+            return (quoted.joined(separator: "\n>\n") + "\n", wordCount)
         }
+    }
+
+    /// The Markdown title in the language of the recognised text when NaturalLanguage is sure of it (Portuguese or
+    /// English, the app's two languages), and in the interface language otherwise.
+    static func markdownHeading(for text: String) -> String {
+        let recognizer = NLLanguageRecognizer()
+        recognizer.languageConstraints = [.portuguese, .english, .spanish, .french, .german, .italian]
+        recognizer.processString(text)
+        if let (language, confidence) = recognizer.languageHypotheses(withMaximum: 1).first, confidence >= 0.6 {
+            switch language {
+            case .portuguese: return "Texto"
+            case .english: return "Text"
+            default: break
+            }
+        }
+        return String(localized: "Texto", comment: "Markdown document title")
+    }
+
+    /// Unwraps book or article prose into one paragraph line, as Raybox does (RB-P3.4). A line-end hyphen is a soft
+    /// break only when the next line starts in lower case («infor-» + «mação» → «informação»); before a capital, a
+    /// digit or a symbol the hyphen belongs to the text («Jean-» + «Paul», «2026-» + «12»), so it stays and the lines
+    /// join without a space. A detached dash («traço -») is followed by a space. When the next line repeats the hyphen
+    /// at its start, one of the two goes: «disse-» + «-me» → «disse-me» (Raybox round-2 audit). When both sides are
+    /// all capitals the hyphen is a soft break too: «INFOR-» + «MAÇÃO» → «INFORMAÇÃO» (audit RGB-04).
+    static func unwrapProse(_ lines: [String]) -> String {
+        var result = ""
+        for (i, raw) in lines.enumerated() {
+            if i == 0 {
+                result = raw
+            } else if result.hasSuffix("-"), !result.hasSuffix(" -"), raw.hasPrefix("-") {
+                result.removeLast()
+                result += raw
+            } else if result.hasSuffix("-"), !result.hasSuffix(" -"),
+                      raw.first?.isLowercase == true || joinsAsCapitals(before: result.dropLast(), after: raw) {
+                result.removeLast()
+                result += raw
+            } else if result.hasSuffix("-"), !result.hasSuffix(" -") {
+                result += raw
+            } else {
+                result += " " + raw
+            }
+        }
+        return result
+    }
+
+    /// True when the word before a line-end hyphen and the word that starts the next line both have letters and no
+    /// lower-case letter («INFOR» + «MAÇÃO»). A capitalised word («Paul») or digits («13») keep the hyphen.
+    static func joinsAsCapitals(before: Substring, after: String) -> Bool {
+        let tail = before.split(whereSeparator: \.isWhitespace).last.map { $0.filter(\.isLetter) } ?? ""
+        let head = after.split(whereSeparator: \.isWhitespace).first.map { $0.filter(\.isLetter) } ?? ""
+        func allCapitals(_ letters: String) -> Bool { !letters.isEmpty && letters.allSatisfy { $0.isUppercase } }
+        return allCapitals(tail) && allCapitals(head)
     }
 
     private static func renderOpticalScanOverlay(cgImage: CGImage, boxes: [CGRect]) throws -> CGImage {

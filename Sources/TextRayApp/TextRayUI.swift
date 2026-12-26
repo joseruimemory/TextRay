@@ -82,21 +82,25 @@ struct TRKeycapButtonStyle: ButtonStyle {
 }
 
 struct TRZapTriggerButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { BodyView(configuration: configuration) }
+    /// DESCARREGADA: the chamber is spent; the trigger still answers (dry fire) but no longer looks live.
+    var isSpent: Bool = false
+    func makeBody(configuration: Configuration) -> some View { BodyView(configuration: configuration, isSpent: isSpent) }
     private struct BodyView: View {
         let configuration: Configuration
+        let isSpent: Bool
         @Environment(\.isEnabled) private var isEnabled
         @State private var isHovered = false
         var body: some View {
+            let isLive = isEnabled && !isSpent
             configuration.label
                 .font(.system(size: 12, weight: .bold, design: .monospaced))
                 .tracking(1.0)
-                .foregroundColor(isEnabled ? Color(red: 0.965, green: 0.965, blue: 0.957) : TRTheme.inkMuted)
+                .foregroundColor(isLive ? Color(red: 0.965, green: 0.965, blue: 0.957) : TRTheme.inkMuted)
                 .padding(.horizontal, 14)
                 .frame(height: 36)
-                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(!isEnabled ? TRTheme.recess : (configuration.isPressed ? TRTheme.rayVermilionPressed : TRTheme.rayVermilion)))
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(isEnabled ? Color.black.opacity(0.24) : TRTheme.hairlineStrong, lineWidth: 1))
-                .scaleEffect(configuration.isPressed ? 0.97 : (isHovered && isEnabled ? 1.015 : 1.0))
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(!isLive ? TRTheme.recess : (configuration.isPressed ? TRTheme.rayVermilionPressed : TRTheme.rayVermilion)))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(isLive ? Color.black.opacity(0.24) : TRTheme.hairlineStrong, lineWidth: 1))
+                .scaleEffect(configuration.isPressed ? 0.97 : (isHovered && isLive ? 1.015 : 1.0))
                 .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
                 .animation(.easeOut(duration: 0.12), value: isHovered)
                 .onHover { isHovered = $0 }
@@ -214,6 +218,8 @@ final class TRSoundEngine {
 
     func playClick(pitch: Double = 1.0) { play(String(format: "click-%.2f", pitch)) { Self.makeClick(pitch: pitch, format: self.format) } }
     func playZap(pitch: Double = 1.0) { play(String(format: "zap-%.2f", pitch)) { Self.makeZap(pitch: pitch, format: self.format) } }
+    /// DESCARREGADA (EMPTY 0/1): the trigger pulled on a spent single-shot chamber dry-fires instead of zapping.
+    func playEmptyClick() { play("empty") { Self.makeDryFireClick(format: self.format) } }
 
     nonisolated static func makeClick(pitch: Double, format: AVAudioFormat) -> AVAudioPCMBuffer {
         let sr = format.sampleRate, dur = 0.06, count = AVAudioFrameCount(sr * dur)
@@ -269,9 +275,31 @@ final class TRSoundEngine {
         }
         return buf
     }
+
+    /// 32 ms hollow dry-fire click: a noise transient, a 1420 Hz pin and a 240 Hz body. Ported verbatim from Raybox
+    /// (`RayboxAudioHaptics.makeDryFireClick`), so the empty chamber sounds the same on both platforms.
+    nonisolated static func makeDryFireClick(format: AVAudioFormat) -> AVAudioPCMBuffer {
+        let sr = format.sampleRate
+        let frames = Int(sr * 0.032)
+        let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
+        buf.frameLength = AVAudioFrameCount(frames)
+        guard let ch = buf.floatChannelData?[0] else { return buf }
+        var seed: UInt32 = 0x2F6E_2B11
+        for i in 0..<frames {
+            let t = Double(i) / sr
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            let noise = Float(Double(seed >> 8) / 8_388_608.0 - 1.0) * Float(exp(-t * 520.0)) * 0.24
+            let pin = Float(sin(2.0 * .pi * 1420.0 * t)) * Float(exp(-t * 210.0)) * 0.20
+            let body = Float(sin(2.0 * .pi * 240.0 * t)) * Float(exp(-t * 140.0)) * 0.16
+            ch[i] = max(-0.7, min(0.7, noise + pin + body))
+        }
+        return buf
+    }
 }
 
 // MARK: - ViewModel
+
+enum SpaceKeyAction: Equatable { case toggle, swallow, passThrough }
 
 @Observable
 @MainActor
@@ -299,7 +327,7 @@ final class TextRayViewModel {
             snap.selectedMode = oldValue
             recordSnapshot(snap)
             TRSoundEngine.shared.playClick(pitch: selectedMode == .prose ? 1.08 : 0.94)
-            if didAttemptOCR { needsZap = true }
+            armAfterChange()
         }
     }
     var selectedFormat: TextExportFormat = .markdown {
@@ -309,11 +337,14 @@ final class TextRayViewModel {
             snap.selectedFormat = oldValue
             recordSnapshot(snap)
             TRSoundEngine.shared.playClick(pitch: selectedFormat.sonicPitchMultiplier)
-            if didAttemptOCR { needsZap = true }
+            armAfterChange()
         }
     }
     var isMuted = false {
-        didSet { TRSoundEngine.shared.isMuted = isMuted }
+        didSet {
+            TRSoundEngine.shared.isMuted = isMuted
+            defaults.set(isMuted, forKey: "textray.muted") // remembered, as in Lenti and Mini (RGB-06)
+        }
     }
 
     var sourceURL: URL?
@@ -332,7 +363,7 @@ final class TextRayViewModel {
     var showChamberFlash = false
     var flashID = UUID()
     var statusBanner: String?
-    var lifetimeScans: Int = UserDefaults.standard.integer(forKey: "textray.lifetime")
+    var lifetimeScans: Int = 0
 
     private let maxHistory = 15
     private(set) var undoStack: [Snapshot] = []
@@ -349,6 +380,40 @@ final class TextRayViewModel {
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
 
+    /// Settings and counters: `.standard` in the app; tests pass their own suite (RGB-11).
+    @ObservationIgnored private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        lifetimeScans = defaults.integer(forKey: "textray.lifetime")
+        isMuted = defaults.bool(forKey: "textray.muted")
+        TRSoundEngine.shared.isMuted = isMuted
+    }
+
+    /// What Space does in the chamber (contract §7): with a result it switches between the text and the image; with
+    /// none it does nothing, and it never reaches the focused button, which could be the trigger (RGB-13). Other
+    /// windows, modified Space and a focused text panel keep their own Space.
+    static func spaceKeyAction(isPlainSpace: Bool, inMainWindow: Bool, textHasFocus: Bool, hasResult: Bool) -> SpaceKeyAction {
+        guard isPlainSpace, inMainWindow, !textHasFocus else { return .passThrough }
+        return hasResult ? .toggle : .swallow
+    }
+
+    /// A setting changed: like Raybox's `armGun()` (RGB-01), a ZAP still running is cancelled, so it can't finish
+    /// with the old settings and leave the chamber spent; a result on screen becomes stale and the gun re-arms.
+    private func armAfterChange() {
+        if isZapping {
+            currentZapTask?.cancel()
+            currentZapTask = nil
+            flashResetTask?.cancel()
+            flashResetTask = nil
+            zapGeneration &+= 1
+            isZapping = false
+            showChamberFlash = false
+            pruneUnreferencedSessionFiles()
+        }
+        if didAttemptOCR { needsZap = true }
+    }
+
     private let sessionFolder: URL = {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("TextRay-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -359,6 +424,22 @@ final class TextRayViewModel {
     }()
 
     var canZap: Bool { sourceURL != nil }
+
+    /// DESCARREGADA (EMPTY 0/1), as in Raybox: Text Ray is a single-shot gun. A ZAP spends the charge, and the result
+    /// on screen (text, or «no text» for an image without any) is what these settings give; the chamber re-arms when
+    /// a setting changes, another image is loaded, or Undo/Redo brings back a state that still needs its ZAP.
+    /// A failed OCR is no result, so the gun stays armed for another try.
+    var isChamberSpent: Bool { didAttemptOCR && !needsZap && !isZapping }
+
+    /// The trigger (ZAP button, ⌘↩): fires when armed, dry-fires on a spent chamber (no repeated ZAP).
+    func pullTrigger() {
+        guard canZap else { return }
+        if isChamberSpent {
+            TRSoundEngine.shared.playEmptyClick()
+            return
+        }
+        zapCurrent()
+    }
 
     /// Extensão real do ficheiro actualmente gerado (ou do formato seleccionado antes de gerar).
     var exportedFileExtension: String {
@@ -523,7 +604,7 @@ final class TextRayViewModel {
         guard url.isFileURL,
               let ut = UTType(filenameExtension: url.pathExtension),
               ut.conforms(to: .image) else {
-            statusBanner = "Ficheiro não é imagem"
+            statusBanner = String(localized: "Ficheiro não é imagem")
             return
         }
         currentZapTask?.cancel()
@@ -632,14 +713,15 @@ final class TextRayViewModel {
                         self.lastExportedFormat = res.format
                         self.extractedText = res.extractedText
                         self.lifetimeScans += 1
-                        UserDefaults.standard.set(self.lifetimeScans, forKey: "textray.lifetime")
-                        self.statusBanner = "\(res.lineCount) linhas · \(res.wordCount) palavras · .\(res.format.fileExtension)"
+                        self.defaults.set(self.lifetimeScans, forKey: "textray.lifetime")
+                        // Each count is its own string, so English gets its plurals; the PT-PT text is unchanged.
+                        self.statusBanner = String(localized: "\(res.lineCount) linhas") + " · " + String(localized: "\(res.wordCount) palavras") + " · .\(res.format.fileExtension)"
                     } else {
                         self.hasDetectedText = false
                         self.currentTextURL = nil
                         self.lastExportedFormat = nil
                         self.extractedText = ""
-                        self.statusBanner = "Nenhum texto detectado"
+                        self.statusBanner = String(localized: "Nenhum texto detectado")
                     }
                     self.recordSnapshot(preZapSnapshot)
                 }
@@ -672,7 +754,7 @@ final class TextRayViewModel {
         pb.clearContents()
         pb.setString(extractedText, forType: .string)
         TRSoundEngine.shared.playClick(pitch: 1.16)
-        statusBanner = "Copiado para a área de transferência"
+        statusBanner = String(localized: "Copiado para a área de transferência")
     }
 
     func saveCurrent() {
@@ -693,9 +775,9 @@ final class TextRayViewModel {
             try data.write(to: dest, options: .atomic)
             savedURL = dest
             TRSoundEngine.shared.playClick(pitch: 1.12)
-            statusBanner = "Guardado: \(dest.lastPathComponent)"
+            statusBanner = String(localized: "Guardado: \(dest.lastPathComponent)")
         } catch {
-            statusBanner = "Erro ao guardar: \(error.localizedDescription)"
+            statusBanner = String(localized: "Erro ao guardar: \(error.localizedDescription)")
         }
     }
 
@@ -718,9 +800,9 @@ final class TextRayViewModel {
                 try data.write(to: dst, options: .atomic)
                 savedURL = dst
                 TRSoundEngine.shared.playClick(pitch: 1.12)
-                statusBanner = "Guardado: \(dst.lastPathComponent)"
+                statusBanner = String(localized: "Guardado: \(dst.lastPathComponent)")
             } catch {
-                statusBanner = "Erro ao guardar: \(error.localizedDescription)"
+                statusBanner = String(localized: "Erro ao guardar: \(error.localizedDescription)")
             }
         }
     }
@@ -1066,7 +1148,7 @@ struct TextRayView: View {
                     .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                     .tracking(0.9)
                     .foregroundColor(vm.needsZap ? TRTheme.rayAmber : TRTheme.inkMuted)
-                Text(vm.needsZap ? "Carrega ZAP" : (vm.statusBanner ?? (vm.lifetimeScans == 0 ? "Pronto" : "\(vm.lifetimeScans) leituras")))
+                Text(vm.needsZap ? String(localized: "Carrega ZAP") : (vm.statusBanner ?? (vm.lifetimeScans == 0 ? String(localized: "Pronto") : String(localized: "\(vm.lifetimeScans) leituras"))))
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundColor(vm.needsZap ? TRTheme.rayAmber : TRTheme.ink)
                     .lineLimit(1).truncationMode(.tail)
@@ -1074,19 +1156,27 @@ struct TextRayView: View {
             .frame(width: TRTheme.twoColWidth, alignment: .leading)
 
             Button {
-                vm.zapCurrent()
+                vm.pullTrigger()
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: vm.isZapping ? "sparkles" : "doc.text.viewfinder").font(.system(size: 11, weight: .bold))
-                    Text(vm.isZapping ? "A LER…" : "ZAP OCR!")
+                    if vm.isChamberSpent {
+                        // DESCARREGADA (EMPTY 0/1), as on Raybox's trigger.
+                        Text(verbatim: "0/1").font(.system(size: 10, weight: .black, design: .monospaced))
+                        Text("DESCARREGADA").font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    } else {
+                        Image(systemName: vm.isZapping ? "sparkles" : "doc.text.viewfinder").font(.system(size: 11, weight: .bold))
+                        Text(vm.isZapping ? "A LER…" : "ZAP OCR!")
+                    }
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
                 .frame(maxWidth: .infinity)
             }
-            .buttonStyle(TRZapTriggerButtonStyle())
+            .buttonStyle(TRZapTriggerButtonStyle(isSpent: vm.isChamberSpent))
             .frame(width: TRTheme.twoColWidth)
             .disabled(!vm.canZap)
             .keyboardShortcut(.return, modifiers: .command)
-            .help("Extrair texto com Apple Vision (⌘↩)")
+            .help(vm.isChamberSpent ? "Descarregada: afina um parâmetro ou carrega outra imagem para voltar a disparar (⌘↩)" : "Extrair texto com Apple Vision (⌘↩)")
         }
         .padding(.horizontal, TRTheme.margin)
         .frame(height: 60)
@@ -1125,11 +1215,7 @@ struct TextRayApp: App {
                 .onAppear {
                     delegate.attach(vm)
                     if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
-                        window.titlebarAppearsTransparent = true
-                        window.titleVisibility = .hidden
-                        window.styleMask.remove(.fullSizeContentView)
-                        window.backgroundColor = TRTheme.nsChassis
-                        window.isMovableByWindowBackground = true
+                        TextRayDelegate.styleChamber(window)
                     }
                 }
                 .onOpenURL { url in
@@ -1152,7 +1238,7 @@ struct TextRayApp: App {
                     .disabled(vm.sourceURL == nil && !vm.hasDetectedText)
             }
             CommandGroup(replacing: .undoRedo) {
-                Button("Desfazer") {
+                Button(String(localized: "Desfazer", comment: "Undo")) {
                     if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.isEditable {
                         NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
                     } else if NSApp.keyWindow?.attachedSheet == nil && !(NSApp.keyWindow is NSPanel) {
@@ -1161,7 +1247,7 @@ struct TextRayApp: App {
                 }
                 .keyboardShortcut("z", modifiers: .command)
 
-                Button("Refazer") {
+                Button(String(localized: "Refazer", comment: "Redo")) {
                     if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.isEditable {
                         NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
                     } else if NSApp.keyWindow?.attachedSheet == nil && !(NSApp.keyWindow is NSPanel) {
@@ -1194,6 +1280,23 @@ struct TextRayApp: App {
 
 @MainActor
 final class TextRayDelegate: NSObject, NSApplicationDelegate {
+    /// The chamber's look: the title hidden, the chassis colour, the content below the title bar, and the window dragged by
+    /// its background. (The transparent bar asked for here SwiftUI turns back off a moment later, on the scene's window, as
+    /// it always has.) By now SwiftUI has put the window at its saved frame, with the full-size content style. Taking that
+    /// style away keeps the content rectangle, so AppKit grows the window by the title bar (512 → 544 pt), and the
+    /// `.contentSize` scene then trims it from the bottom: the window rose 32 pt on every launch, until it reached the menu
+    /// bar (RGA3-02). The frame goes back to what it was, so the window opens where it was left, at the same size and with
+    /// the content where it always was.
+    static func styleChamber(_ win: NSWindow) {
+        let frame = win.frame
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        win.styleMask.remove(.fullSizeContentView)
+        win.setFrame(frame, display: true)
+        win.backgroundColor = TRTheme.nsChassis
+        win.isMovableByWindowBackground = true
+    }
+
     weak var vm: TextRayViewModel?
     private var pendingURL: URL?
     private var spaceMonitor: Any?
@@ -1206,18 +1309,19 @@ final class TextRayDelegate: NSObject, NSApplicationDelegate {
         }
         if spaceMonitor == nil {
             spaceMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard Int(event.keyCode) == kVK_Space,
-                      event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
-                      NSApp.keyWindow?.canBecomeMain == true,
-                      let vm = self?.vm,
-                      vm.didAttemptOCR else {
-                    return event
+                guard let vm = self?.vm else { return event }
+                let action = TextRayViewModel.spaceKeyAction(
+                    isPlainSpace: Int(event.keyCode) == kVK_Space
+                        && event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+                    inMainWindow: NSApp.keyWindow?.canBecomeMain == true,
+                    textHasFocus: !vm.showingScanOverlay && NSApp.keyWindow?.firstResponder is NSTextView,
+                    hasResult: vm.didAttemptOCR
+                )
+                switch action {
+                case .toggle: vm.toggleScanOverlay(); return nil
+                case .swallow: return nil
+                case .passThrough: return event
                 }
-                if !vm.showingScanOverlay, NSApp.keyWindow?.firstResponder is NSTextView {
-                    return event
-                }
-                vm.toggleScanOverlay()
-                return nil
             }
         }
     }
